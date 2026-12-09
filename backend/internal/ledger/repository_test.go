@@ -35,17 +35,34 @@ func mustAccount(t *testing.T, r *Repository, currency string) Account {
 	return a
 }
 
+func mustSystemAccount(t *testing.T, r *Repository, currency string) Account {
+	t.Helper()
+	a := mustAccount(t, r, currency)
+	_, err := r.pool.Exec(context.Background(),
+		`UPDATE accounts SET allow_negative = true WHERE id = $1`, a.ID)
+	if err != nil {
+		t.Fatalf("mark system account: %v", err)
+	}
+	return a
+}
+
 func TestTransfer_ZeroSum(t *testing.T) {
 	r := newTestRepo(t)
 	ctx := context.Background()
-	a, b := mustAccount(t, r, "IDR"), mustAccount(t, r, "IDR")
+	a, b := mustSystemAccount(t, r, "IDR"), mustAccount(t, r, "IDR")
 
 	if _, err := r.Transfer(ctx, a.ID, b.ID, 1000); err != nil {
 		t.Fatalf("transfer: %v", err)
 	}
 
-	balA, _ := r.GetBalance(ctx, a.ID)
-	balB, _ := r.GetBalance(ctx, b.ID)
+	balA, _, err := r.GetBalance(ctx, a.ID)
+	if err != nil {
+		t.Fatalf("balance a: %v", err)
+	}
+	balB, _, err := r.GetBalance(ctx, b.ID)
+	if err != nil {
+		t.Fatalf("balance b: %v", err)
+	}
 	if balA != -1000 || balB != 1000 {
 		t.Fatalf("got balances %d and %d, want -1000 and 1000", balA, balB)
 	}
@@ -81,7 +98,13 @@ func TestTransfer_RejectsBadInput(t *testing.T) {
 	}
 
 	// A rejected transfer must leave no trace.
-	if bal, _ := r.GetBalance(ctx, idr.ID); bal != 0 {
-		t.Fatalf("balance changed after rejected transfers: %d", bal)
+	for _, acc := range []Account{idr, usd} {
+		bal, _, err := r.GetBalance(ctx, acc.ID)
+		if err != nil {
+			t.Fatalf("balance of %d: %v", acc.ID, err)
+		}
+		if bal != 0 {
+			t.Fatalf("account %d balance changed after rejected transfers: %d", acc.ID, bal)
+		}
 	}
 }

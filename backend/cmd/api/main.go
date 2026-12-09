@@ -11,67 +11,83 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/joho/godotenv"
 
 	"github.com/senjiss6/ledger/internal/httpapi"
-	"github.com/senjiss6/ledger/internal/repository"
+	"github.com/senjiss6/ledger/internal/ledger"
 )
 
 func main() {
-	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
-
-	if err := run(log); err != nil {
-		log.Error("fatal", "err", err)
+	if err := run(); err != nil {
+		slog.Error("fatal", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger) error {
+func run() error {
+	// load file env
+	for _, p := range []string{".env", "../.env"} {
+		if err := godotenv.Load(p); err == nil {
+			slog.Info("loaded env file", "path", p)
+			break
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// dsn := getenv("DATABASE_URL", "postgres://ledger:ledger@localhost:5433/ledger?sslmode=disable")
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
-		dsn = "postgres://ledger:ledger@localhost:5433/ledger?sslmode=disable"
+		return errors.New("DATABASE_URL is not set (copy .env.example to .env)")
 	}
-
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
-
-	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := pool.Ping(pingCtx); err != nil {
+	if err := pool.Ping(ctx); err != nil {
 		return err
 	}
-	log.Info("database connected")
 
-	repo := repository.NewAccountRepository(pool)
-	srv := httpapi.NewServer(repo, log)
+	repo := ledger.NewRepository(pool)
 
-	httpSrv := &http.Server{
-		Addr:              ":8080",
-		Handler:           srv.Routes(),
+	srv := &http.Server{
+		Addr:              getenv("ADDR", ":8080"),
+		Handler:           httpapi.NewRouter(repo),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
-	errCh := make(chan error, 1)
+	serveErr := make(chan error, 1)
 	go func() {
-		log.Info("listening", "addr", httpSrv.Addr)
-		errCh <- httpSrv.ListenAndServe()
+		slog.Info("listening", "addr", srv.Addr)
+		serveErr <- srv.ListenAndServe()
 	}()
 
 	select {
-	case err := <-errCh:
+	case err := <-serveErr:
 		if !errors.Is(err, http.ErrServerClosed) {
 			return err
 		}
 	case <-ctx.Done():
-		log.Info("shutting down")
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		return httpSrv.Shutdown(shutCtx)
+		slog.Info("shutdown signal received")
 	}
-	return nil
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return err
+	}
+	slog.Info("shutdown complete")
+	return nil // deferred pool.Close() runs after in-flight requests finish
+}
+
+func getenv(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
 }
